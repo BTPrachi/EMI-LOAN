@@ -257,3 +257,43 @@ Postman assets are stored in `postman/`:
 - `mocks/`: mock definitions
 
 Import the relevant collection and environment into Postman, set the base URL to `http://localhost:5000`, and add the JWT token to protected requests.
+
+## Backend and Database Q&A
+
+These answers cover the backend and database only; frontend structure is outside this README's scope.
+
+### 1. How is authentication and authorization handled, and how should it be secured?
+
+The current backend has a single admin role. Admin passwords are stored as bcrypt hashes (the seed script uses a cost factor of 12). Login issues a signed JWT containing the admin ID and `admin` role; the middleware verifies the token and role for customer and loan routes. The token is returned to the client and is expected in the `Authorization: Bearer` header. Tokens expire after `JWT_EXPIRES_IN`, which defaults to one day.
+
+For production, keep this role-based approach if there is only one admin permission level; add explicit permissions if roles grow. Require HTTPS, use a long random secret stored in a secrets manager, shorten token lifetime as appropriate, rate-limit login, validate request bodies, and avoid logging credentials or tokens. The login controller currently logs the submitted email and password, which must be removed. Configure CORS with the specific trusted frontend origin(s), not a wildcard/reflected origin. Apply authentication to every sensitive route: repayment routes and the dashboard route are currently public, unlike customer and loan routes. Consider refresh/revocation support if administrators need immediate logout or token invalidation.
+
+### 2. How are the backend and database structured, and why these libraries and relationships?
+
+The backend is organized as an Express REST API: route modules map endpoints to controllers, controllers handle HTTP and business logic, middleware verifies admin JWTs, and the EMI service contains a calculation helper. TypeScript adds static checking; `pg` provides PostgreSQL connection pooling and parameterized queries; `bcrypt` hashes passwords; `jsonwebtoken` signs and verifies tokens; and `dotenv` loads local environment configuration.
+
+PostgreSQL fits the relational data and transactional workflows. The current relationships are one customer to many loans, one loan to many installments, and (as used by the repayment controller) one installment to a payment. Foreign keys, unique customer emails, unique `(loan_id, installment_number)`, check constraints, and indexes enforce some integrity. However, the schema initializer does not currently create the `payments` table even though the controller reads and writes it. Add a migration for that table, including an installment foreign key and a unique constraint on `installment_id` for one payment per installment, before using repayment endpoints.
+
+### 3. How are EMI amounts, rounding, and loan status transitions handled?
+
+Loan creation calculates flat interest and total repayment using PostgreSQL `NUMERIC`, rounds interest to two decimal places, and stores the rounded monthly EMI. Disbursement creates installments in a transaction and adjusts the final installment to make the schedule sum to the loan total. The separate `calculateEMI` service instead converts values to integer paise and distributes leftover paise across the earliest installments. These are two different calculation paths and should be unified and tested, especially for fractional rates and tenures that do not divide the total evenly.
+
+The service-generated schedule also attempts to insert an `emi_amount` column that is absent from the current installments table. The disbursement schedule's month-date calculation should also be checked for end-of-month dates. Loan transitions are intended to be `pending` to `approved` or `rejected`, `approved` to `disbursed`, and `disbursed` to `closed`. Approval/rejection updates are conditional on `pending`; disbursement and closing verify the current state, and closing requires every installment to be paid.
+
+### 4. How are duplicate payments and simultaneous requests handled?
+
+The payment handler starts a database transaction, locks the installment and its loan with `FOR UPDATE`, rejects a non-disbursed loan or non-pending installment, inserts the payment, conditionally changes the installment from `pending` to `paid`, and commits both changes together. Competing requests for the same installment therefore serialize; after the first commit, the next request sees a paid installment and is rejected. Disbursement and schedule generation similarly lock the loan.
+
+This protection depends on the missing `payments` table being created correctly. Enforce one payment per installment with a database `UNIQUE` constraint as a final safeguard, and keep the payment insert and installment update in the same transaction. The current payment API has no idempotency key and is not authenticated, so it is not production-ready for real payment processing.
+
+### 5. How was AI-generated code reviewed and tested, and what issues were found?
+
+Review should verify generated code against the route middleware, SQL schema, transaction boundaries, and edge cases rather than relying on a successful response alone. In this code review, several implementation mismatches were identified: payment endpoints and the dashboard lack authentication; the login handler logs credentials; the payment table is referenced but not initialized; the schedule generator references an undefined `emi_amount` column; and two EMI calculation paths use different rounding rules. These should be corrected and covered with tests for authorization, duplicate/concurrent payments, transaction rollback, rounding, and loan-state transitions.
+
+The current `package.json` defines a TypeScript build but no automated test script or test framework. No automated test results are claimed here. At minimum, run `npm run build` and add integration tests against PostgreSQL before release.
+
+### 6. How should this application be deployed and secured, and what limitations remain?
+
+Deploy behind a TLS-terminating reverse proxy or managed ingress, run the compiled Node.js application as a non-root service, and use a managed PostgreSQL instance with private network access, least-privilege credentials, encrypted backups, and tested restore procedures. Store secrets outside source control, restrict CORS, authenticate all sensitive routes, add request validation and rate limits, centralize sanitized logs and monitoring, and use versioned database migrations rather than relying only on startup-time `CREATE TABLE IF NOT EXISTS`.
+
+Remaining limitations in the current code include public repayment/dashboard endpoints, credential logging, no configured automated tests, no payment-table initializer, the schedule-column and EMI-rounding mismatches, and no payment-provider integration, idempotency mechanism, token revocation, or documented migration/backup process. Resolve these before production use.
