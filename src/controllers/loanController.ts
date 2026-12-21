@@ -104,24 +104,154 @@ const result = await pool.query(
 // ==========================================
 // 2. GET ALL LOANS
 // ==========================================
-export const getLoans = async (req: Request, res: Response) => {
+// export const getLoans = async (req: Request, res: Response) => {
+//   try {
+//     const result = await pool.query(
+//       `SELECT
+//         l.*,
+//         c.full_name,
+//         c.email,
+//         c.phone
+//        FROM admin_schema.loans l
+//        JOIN admin_schema.customers c
+//          ON l.customer_id = c.id
+//        ORDER BY l.created_at DESC`
+//     );
+
+//     return res.status(200).json({
+//       message: "Loans fetched successfully",
+//       total: result.rows.length,
+//       loans: result.rows,
+//     });
+
+//   } catch (error) {
+//     console.error("Get loans error:", error);
+
+//     return res.status(500).json({
+//       message: "Internal server error",
+//     });
+//   }
+// };
+
+
+
+
+export const getLoans = async (
+  req: Request,
+  res: Response
+) => {
   try {
+    // Pagination
+    const page = Math.max(1, Number(req.query.page) || 1);
+
+    const limit = Math.min(
+      100,
+      Math.max(1, Number(req.query.limit) || 10)
+    );
+
+    const offset = (page - 1) * limit;
+
+    // Search
+    const search = String(req.query.search || "").trim();
+
+    // Status filter
+    const status = String(
+      req.query.status || "ALL"
+    ).trim().toUpperCase();
+
+    const allowedStatuses = [
+      "ALL",
+      "DISBURSED",
+      "REJECTED",
+      "CLOSED",
+      "APPROVED",
+      "PENDING"
+    ];
+
+    if (!allowedStatuses.includes(status)) {
+      return res.status(400).json({
+        message: "Invalid loan status",
+        allowedStatuses,
+        status: false
+      });
+    }
+
+    // Main query
     const result = await pool.query(
       `SELECT
-        l.*,
-        c.full_name,
-        c.email,
-        c.phone
+          l.*,
+          c.full_name,
+          c.email,
+          c.phone
+
        FROM admin_schema.loans l
+
        JOIN admin_schema.customers c
          ON l.customer_id = c.id
-       ORDER BY l.created_at DESC`
+
+       WHERE
+         ($1 = 'ALL' OR UPPER(l.status) = $1)
+
+         AND (
+           $2 = ''
+           OR c.full_name ILIKE '%' || $2 || '%'
+           OR c.email ILIKE '%' || $2 || '%'
+           OR c.phone ILIKE '%' || $2 || '%'
+           OR l.id::TEXT ILIKE '%' || $2 || '%'
+         )
+
+       ORDER BY l.created_at DESC
+
+       LIMIT $3 OFFSET $4`,
+
+      [status, search, limit, offset]
     );
+
+    // Count query
+    const countResult = await pool.query(
+      `SELECT COUNT(*) AS total
+
+       FROM admin_schema.loans l
+
+       JOIN admin_schema.customers c
+         ON l.customer_id = c.id
+
+       WHERE
+         ($1 = 'ALL' OR UPPER(l.status) = $1)
+
+         AND (
+           $2 = ''
+           OR c.full_name ILIKE '%' || $2 || '%'
+           OR c.email ILIKE '%' || $2 || '%'
+           OR c.phone ILIKE '%' || $2 || '%'
+           OR l.id::TEXT ILIKE '%' || $2 || '%'
+         )`,
+
+      [status, search]
+    );
+
+    const total = Number(countResult.rows[0].total);
 
     return res.status(200).json({
       message: "Loans fetched successfully",
-      total: result.rows.length,
+
+      filters: {
+        status,
+        search
+      },
+
+      pagination: {
+        totalRecords: total,
+        currentPage: page,
+        limit,
+        totalPages: Math.ceil(total / limit),
+        hasNextPage: page * limit < total,
+        hasPreviousPage: page > 1
+      },
+
       loans: result.rows,
+
+      status: true
     });
 
   } catch (error) {
@@ -129,9 +259,12 @@ export const getLoans = async (req: Request, res: Response) => {
 
     return res.status(500).json({
       message: "Internal server error",
+      status: false
     });
   }
 };
+
+
 
 
 // ==========================================
@@ -167,14 +300,25 @@ export const getLoanById = async (req: Request, res: Response) => {
     }
 
     // Get EMI installments
-    const installments = await pool.query(
-      `SELECT *
-       FROM admin_schema.installments
-       WHERE loan_id = $1::integer
-       ORDER BY installment_number ASC`,
-      [id]
-    );
-
+    // const installments = await pool.query(
+    //   `SELECT *
+    //    FROM admin_schema.installments
+    //    WHERE loan_id = $1::integer
+    //    ORDER BY installment_number ASC`,
+    //   [id]
+    // );
+     const installments = await pool.query(
+  `SELECT
+      i.*,
+      ROUND(l.principal_amount / l.tenure_months, 2) AS principal_amount,
+      ROUND(l.interest_amount / l.tenure_months, 2) AS interest_amount
+   FROM admin_schema.installments i
+   JOIN admin_schema.loans l
+     ON i.loan_id = l.id
+   WHERE i.loan_id = $1::integer
+   ORDER BY i.installment_number ASC`,
+  [id]
+);
     return res.status(200).json({
       message: "Loan details fetched successfully",
       loan: loan.rows[0],
@@ -196,11 +340,13 @@ export const getLoanById = async (req: Request, res: Response) => {
 // ==========================================
 export const approveLoan = async (req: Request, res: Response) => {
   try {
-    const id = Number(req.params.id);
+    const id = Number(req.body.loanId);
 
     if (!Number.isInteger(id) || id <= 0) {
       return res.status(400).json({
         message: "Invalid loan ID",
+        status: false,
+        statusCode: 400,
       });
     }
 
@@ -226,17 +372,21 @@ export const approveLoan = async (req: Request, res: Response) => {
       if (existing.rows.length === 0) {
         return res.status(404).json({
           message: "Loan not found",
+          status: false,
+          statusCode: 404,
         });
       }
 
       return res.status(409).json({
         message: `Cannot approve loan with status: ${existing.rows[0].status}`,
+        
       });
     }
 
     return res.status(200).json({
       message: "Loan approved successfully",
-      loan: result.rows[0],
+      status: true,
+      statusCode: 200,
     });
 
   } catch (error) {
@@ -244,6 +394,8 @@ export const approveLoan = async (req: Request, res: Response) => {
 
     return res.status(500).json({
       message: "Internal server error",
+      status: false,
+      statusCode: 500,
     });
   }
 };
@@ -259,6 +411,8 @@ export const rejectLoan = async (req: Request, res: Response) => {
     if (!Number.isInteger(id) || id <= 0) {
       return res.status(400).json({
         message: "Invalid loan ID",
+        status: false,
+        statusCode: 400,
       });
     }
 
@@ -284,17 +438,24 @@ export const rejectLoan = async (req: Request, res: Response) => {
       if (existing.rows.length === 0) {
         return res.status(404).json({
           message: "Loan not found",
+          status: false,
+          statusCode: 404,
         });
       }
 
       return res.status(409).json({
         message: `Cannot reject loan with status: ${existing.rows[0].status}`,
+        status: false,
+        statusCode: 409,
+
       });
     }
 
     return res.status(200).json({
       message: "Loan rejected successfully",
-      loan: result.rows[0],
+     
+      status: true,
+      statusCode: 200,
     });
 
   } catch (error) {
@@ -302,6 +463,8 @@ export const rejectLoan = async (req: Request, res: Response) => {
 
     return res.status(500).json({
       message: "Internal server error",
+      status: false,
+      statusCode: 500,
     });
   }
 };
@@ -311,11 +474,13 @@ export const rejectLoan = async (req: Request, res: Response) => {
 // 6. DISBURSE LOAN AND GENERATE EMI SCHEDULE
 // ==========================================
 export const disburseLoan = async (req: Request, res: Response) => {
-  const id = Number(req.params.id);
+  const id = Number(req.body.loanId);
 
   if (!Number.isInteger(id) || id <= 0) {
     return res.status(400).json({
       message: "Invalid loan ID",
+      status: false,
+      statusCode: 400
     });
   }
 
@@ -433,9 +598,12 @@ const schedule = await client.query(
 
     return res.status(200).json({
       message: "Loan disbursed and EMI schedule generated successfully",
-      loan: updatedLoan.rows[0],
-      total_installments: schedule.rows.length,
-      installments: schedule.rows,
+      // loan: updatedLoan.rows[0],
+      // total_installments: schedule.rows.length,
+      // installments: schedule.rows,
+      status: true,
+      statusCode: 200,
+
     });
 
   } catch (error) {
@@ -451,6 +619,8 @@ const schedule = await client.query(
 
     return res.status(500).json({
       message: "Loan disbursement failed",
+      status: false,
+      statusCode: 500,
     });
 
   } finally {
