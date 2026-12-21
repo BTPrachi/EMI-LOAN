@@ -29,13 +29,13 @@ router.get("/", getLoans);
 router.get("/:id", getLoanById);
 
 // Approve loan
-router.patch("/:id/approve", approveLoan);
+router.patch("/approve", approveLoan);
 
 // Reject loan
-router.patch("/:id/reject", rejectLoan);
+router.patch("/reject", rejectLoan);
 
 // Disburse loan and generate EMI schedule
-router.patch("/:id/disburse", disburseLoan);
+router.patch("/disburse", disburseLoan);
 
 router.put("/close/:loanId", closeLoan);
 
